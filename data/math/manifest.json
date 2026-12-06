@@ -1,0 +1,18 @@
+{
+  "gsm8k": [
+    "openai/gsm8k",
+    "740312add88f781978c0658806c59bc2815b9866"
+  ],
+  "preferences": [
+    "argilla/distilabel-math-preference-dpo",
+    "440a59870da94a4c252c8f0031e7412cd1dfe3f2"
+  ],
+  "seed": 42,
+  "counts": {
+    "sft": 5980,
+    "rl": 1120,
+    "validation": 373,
+    "test": 1319,
+    "dpo": 2384
+  }
+}
