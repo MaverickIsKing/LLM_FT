@@ -74,16 +74,20 @@ Argilla supplies 2,418 synthetic math preference pairs covering topics including
 
 ## Read the implementation
 
+Start with `train_step` in [training.py](src/mathft/training.py) to follow one batch. SFT and DPO take one optimizer step on saved examples. PPO and GRPO call `collect` once. With the default `--update-epochs 2`, they then call `update` twice on those same responses.
+
 | Topic | What to look for | Source |
 | --- | --- | --- |
 | SFT | Teacher forcing on solution tokens and EOS. The last prompt token predicts the first response token. Prompt tokens contribute no loss. | [Completion scoring](src/mathft/model.py), [training loop](src/mathft/training.py) |
 | LoRA | PEFT freezes each original projection and learns a low-rank update `(alpha/r) B A` for attention Q, K, V, and O. The default rank is 16 and alpha is 32. | [Model and adapter loading](src/mathft/model.py) |
-| DPO | Sum response log probabilities, form the chosen-minus-rejected margin, subtract the frozen SFT margin, and optimize the logistic loss. | [Objectives](src/mathft/objectives.py), [offline update](src/mathft/training.py) |
-| PPO | Sample from the current policy, apply per-token reference KL costs and a terminal correctness reward, estimate advantages with GAE, and jointly train the clipped actor and a scalar value head. | [Rollout collection and update](src/mathft/training.py) |
-| GRPO | Sample multiple completions per question, standardize rewards within that group, and optimize a clipped policy objective with an explicit reference KL penalty. | [Group advantages](src/mathft/objectives.py), [online update](src/mathft/training.py) |
+| DPO | Compare the chosen and rejected answers under both the frozen reference and the live policy. Train on the difference between their preference margins. | [`dpo_pair_loss`](src/mathft/training.py) → [`dpo_loss`](src/mathft/objectives.py) |
+| PPO | Sample one answer per question. Apply the KL cost at every token and add correctness at the last token. GAE produces token advantages for the actor and return targets for the critic. | [`ppo_rollout`](src/mathft/training.py) → [`gae` and `ppo_loss`](src/mathft/objectives.py) |
+| GRPO | Standardize rewards among answers to the same question. Use each answer’s advantage for all its tokens and add a reference KL penalty to the actor loss. | [`grpo_rollouts`](src/mathft/training.py) → [`group_advantages` and `grpo_loss`](src/mathft/objectives.py) |
 | Inference and evaluation | Decode only generated tokens, score each final answer, and retain each prediction for inspection. | [Evaluation](src/mathft/evaluation.py), [grading](src/mathft/data.py) |
 
-The sampler uses unfiltered multinomial draws at temperature 1 for online training. Each sampled response ends at its first EOS or the token budget. The update scores exactly those actions, including EOS, and holds the behavior-policy log probabilities fixed across optimization epochs. A LoRA SFT warm start uses a second, frozen copy of its adapter on the shared backbone. A full SFT warm start uses the frozen full checkpoint as the reference and trains a fresh adapter.
+The sampler uses unfiltered multinomial draws at temperature 1 for online training. Each sampled response ends at its first EOS or the token budget. During collection, the actor supplies `old_logps` and the frozen SFT model supplies `ref_logps` for those same tokens. Before every optimizer step, `online_loss` recomputes `new_logps` with the current actor. The next batch starts with fresh samples and fresh `old_logps`.
+
+A LoRA SFT warm start uses a second, frozen copy of its adapter on the shared backbone. A full SFT warm start uses the frozen full checkpoint as the reference and trains a fresh adapter.
 
 A correct online answer earns 1 and every other answer earns 0. Watch `reward` alongside `format_rate`. For GRPO, `mixed_group_fraction` counts the fraction of prompts whose completions received different rewards. When it is zero, those groups supply zero reward advantage. Inspect SFT validation outputs and completion lengths if training repeatedly sees this condition.
 

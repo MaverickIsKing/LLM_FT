@@ -10,9 +10,11 @@ def dpo_loss(policy_margin, reference_margin, beta):
     return -F.logsigmoid(beta * (policy_margin - reference_margin))
 
 
-def group_advantages(rewards):
-    # Compare completions for the SAME question. Equal rewards give zero signal.
-    return (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-6)
+def clipped_loss(logps, old_logps, advantages, clip):
+    """PPO and GRPO compare the live actor to the actor that sampled these tokens."""
+    ratio = (logps - old_logps).exp()
+    bounded = ratio.clamp(1 - clip, 1 + clip)
+    return -torch.minimum(ratio * advantages, bounded * advantages).mean()
 
 
 def gae(rewards, values, lam=0.95):
@@ -27,13 +29,25 @@ def gae(rewards, values, lam=0.95):
     return advantages, advantages + values
 
 
-def clipped_loss(logps, old_logps, advantages, clip):
-    # Old log-probabilities stay fixed across update epochs on each rollout.
-    ratio = (logps - old_logps).exp()
-    bounded = ratio.clamp(1 - clip, 1 + clip)
-    return -torch.minimum(ratio * advantages, bounded * advantages).mean()
+def ppo_loss(new_logps, new_values, rollout, clip):
+    """The actor and critic share LoRA weights. The critic also trains its value head."""
+    actor_loss = clipped_loss(new_logps, rollout.old_logps, rollout.advantages, clip)
+    critic_loss = F.mse_loss(new_values, rollout.returns)
+    return actor_loss + 0.5 * critic_loss
+
+
+def group_advantages(rewards):
+    # Compare completions for the SAME question. Equal rewards give zero signal.
+    return (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-6)
 
 
 def reference_kl(logps, ref_logps):
     delta = ref_logps - logps
     return (torch.expm1(delta) - delta).mean()
+
+
+def grpo_loss(new_logps, rollout, clip, kl):
+    """Broadcast the answer's advantage over its tokens and penalize live policy drift."""
+    actor_loss = clipped_loss(new_logps, rollout.old_logps, rollout.advantages, clip)
+    kl_loss = reference_kl(new_logps, rollout.ref_logps)
+    return actor_loss + kl * kl_loss

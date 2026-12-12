@@ -1,4 +1,4 @@
-"""Explicit PyTorch update loops. One sequence per forward keeps peak memory low."""
+"""Train on fixed examples (SFT/DPO) or collect a fresh rollout batch (PPO/GRPO)."""
 
 import json
 import math
@@ -7,12 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
-import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from .data import correct, final_answer, new_directory, read_rows, write_json
-from .model import generate, load, prompt_ids, reference, resolve_device, response_ids, save_policy, score
-from .objectives import clipped_loss, dpo_loss, gae, group_advantages, reference_kl
+from .model import (
+    generate, load, prompt_ids, reference, resolve_device, response_ids, save_policy, score,
+)
+from .objectives import dpo_loss, gae, group_advantages, grpo_loss, ppo_loss
 
 
 def batches(rows, size, seed):
@@ -31,88 +32,123 @@ def batches(rows, size, seed):
 def encode_rows(rows, tok, args):
     encoded = []
     for row in rows:
-        p = prompt_ids(tok, row["question"], numeric=args.method != "dpo")
+        prompt = prompt_ids(tok, row["question"], numeric=args.method != "dpo")
         if args.method in ("ppo", "grpo"):
-            if len(p) + args.max_new_tokens <= args.max_length:
-                encoded.append((p, row["gold"]))
+            # Online training needs room to sample a whole response.
+            if len(prompt) + args.max_new_tokens <= args.max_length:
+                encoded.append((prompt, row["gold"]))
             continue
         texts = [row["solution"]] if args.method == "sft" else [row["chosen"], row["rejected"]]
         answers = [response_ids(tok, text) for text in texts]
         # Dropping overlong rows preserves both the scored final answer and EOS.
-        if len(p) + max(map(len, answers)) <= args.max_length:
-            encoded.append((p, *answers))
+        if len(prompt) + max(map(len, answers)) <= args.max_length:
+            encoded.append((prompt, *answers))
     if not encoded:
         raise ValueError("No complete examples fit. Increase --max-length or reduce --max-new-tokens.")
     return encoded
 
 
-def offline_loss(policy, row, args):
-    if args.method == "sft":
-        logps, _ = score(policy, *row)
-        return -logps.mean()
-    prompt, chosen, rejected = row
+def preference_margin(policy, prompt, chosen, rejected):
+    """DPO compares the two complete answers, including their EOS tokens."""
+    chosen_logps, _ = score(policy, prompt, chosen)
+    rejected_logps, _ = score(policy, prompt, rejected)
+    return chosen_logps.sum() - rejected_logps.sum()
 
-    def margin():
-        positive, _ = score(policy, prompt, chosen)
-        negative, _ = score(policy, prompt, rejected)
-        return positive.sum() - negative.sum()
 
+def dpo_pair_loss(policy, pair, beta):
+    # Score the same preference pair twice. Only the live margin carries gradients.
     with reference(policy):
-        ref_margin = margin()
-    return dpo_loss(margin(), ref_margin, args.beta)
+        ref_margin = preference_margin(policy, *pair)
+    policy_margin = preference_margin(policy, *pair)
+    return dpo_loss(policy_margin, ref_margin, beta)
 
 
-@dataclass
+def offline_loss(policy, row, args):
+    if args.method == "dpo":
+        return dpo_pair_loss(policy, row, args.beta)
+    logps, _ = score(policy, *row)
+    return -logps.mean()
+
+
+@dataclass(frozen=True)
 class Rollout:
+    """One sampled answer and its fixed training targets for all update epochs."""
+
     prompt: list[int]
     response: list[int]
     old_logps: torch.Tensor
     ref_logps: torch.Tensor
     advantages: torch.Tensor
-    returns: torch.Tensor | None
+    returns: torch.Tensor | None = None  # Only PPO trains a value head.
 
 
 @torch.no_grad()
-def collect(policy, tok, critic, batch, args):
-    rollouts, rewards, formatted, mixed = [], [], 0, 0
-    group = args.group_size if args.method == "grpo" else 1
-    for prompt, gold in batch:
-        responses = generate(policy, tok, prompt, args.max_new_tokens, count=group, sample=True)
-        texts = tok.batch_decode(responses, skip_special_tokens=True)
-        scores = torch.tensor([float(correct(t, gold)) for t in texts], device=policy.device)
-        rewards.extend(scores.tolist())
-        formatted += sum(final_answer(t) is not None for t in texts)
-        mixed += int(scores.min() != scores.max())
-        relative = group_advantages(scores) if critic is None else None
+def ppo_rollout(policy, critic, prompt, response, reward, kl):
+    """Give each sampled token a reward, then estimate its advantage and return."""
+    old_logps, old_values = score(policy, prompt, response, critic)
+    with reference(policy):
+        ref_logps, _ = score(policy, prompt, response)
 
-        for i, response in enumerate(responses):
-            old, values = score(policy, prompt, response, critic)
-            with reference(policy):
-                ref, _ = score(policy, prompt, response)
-            if critic is None:
-                advantages, returns = relative[i], None
-            else:
-                # KL shapes each token reward. Correctness arrives once, at EOS
-                # or the generation horizon. GAE propagates it to earlier actions.
-                shaped = -args.kl * (old - ref)
-                shaped[-1] += scores[i]
-                advantages, returns = gae(shaped, values)
-            rollouts.append(Rollout(prompt, response, old, ref, advantages, returns))
-    stats = {"reward": sum(rewards) / len(rewards), "format_rate": formatted / len(rewards)}
-    if critic is None:
+    # The KL cost applies to every token. Correctness arrives once, at EOS
+    # or the length limit. GAE carries that signal back to earlier tokens.
+    token_rewards = -kl * (old_logps - ref_logps)
+    token_rewards[-1] += reward
+    advantages, returns = gae(token_rewards, old_values)
+    return Rollout(prompt, response, old_logps, ref_logps, advantages, returns)
+
+
+@torch.no_grad()
+def grpo_rollouts(policy, prompt, responses, rewards):
+    """Compare answers to this prompt only. Each answer gets one scalar advantage."""
+    advantages = group_advantages(torch.tensor(rewards, device=policy.device))
+    rollouts = []
+    for response, advantage in zip(responses, advantages, strict=True):
+        old_logps, _ = score(policy, prompt, response)
+        with reference(policy):
+            ref_logps, _ = score(policy, prompt, response)
+        rollouts.append(Rollout(prompt, response, old_logps, ref_logps, advantage))
+    return rollouts
+
+
+def collect(policy, tok, critic, batch, args):
+    """Sample and grade once per prompt, before making any optimizer updates."""
+    if args.method == "ppo" and critic is None:
+        raise ValueError("PPO requires a critic to estimate per-token values.")
+    if args.method == "grpo" and critic is not None:
+        raise ValueError("GRPO uses group rewards and expects no critic.")
+
+    count = 1 if args.method == "ppo" else args.group_size
+    rollouts = []
+    correct_count = formatted = mixed = 0
+    for prompt, gold in batch:
+        responses = generate(policy, tok, prompt, args.max_new_tokens, count=count, sample=True)
+        texts = tok.batch_decode(responses, skip_special_tokens=True)
+        rewards = [float(correct(text, gold)) for text in texts]
+        correct_count += sum(rewards)
+        formatted += sum(final_answer(text) is not None for text in texts)
+
+        if args.method == "ppo":
+            rollouts.append(ppo_rollout(policy, critic, prompt, responses[0], rewards[0], args.kl))
+        else:
+            rollouts.extend(grpo_rollouts(policy, prompt, responses, rewards))
+            mixed += min(rewards) != max(rewards)
+
+    stats = {"reward": correct_count / len(rollouts), "format_rate": formatted / len(rollouts)}
+    if args.method == "grpo":
         stats["mixed_group_fraction"] = mixed / len(batch)
     return rollouts, stats
 
 
 def online_loss(policy, critic, rollout, args):
-    logps, values = score(policy, rollout.prompt, rollout.response, critic)
-    actor = clipped_loss(logps, rollout.old_logps, rollout.advantages, args.clip)
-    if critic is None:
-        return actor + args.kl * reference_kl(logps, rollout.ref_logps)
-    return actor + 0.5 * F.mse_loss(values, rollout.returns)
+    """Re-score the saved tokens with the current weights before each update."""
+    new_logps, new_values = score(policy, rollout.prompt, rollout.response, critic)
+    if args.method == "ppo":
+        return ppo_loss(new_logps, new_values, rollout, args.clip)
+    return grpo_loss(new_logps, rollout, args.clip, args.kl)
 
 
 def update(items, loss_fn, optimizer, parameters):
+    """Accumulate one example at a time to keep peak activation memory low."""
     optimizer.zero_grad(set_to_none=True)
     total = 0.0
     for item in items:
@@ -122,6 +158,24 @@ def update(items, loss_fn, optimizer, parameters):
     torch.nn.utils.clip_grad_norm_(parameters, max_norm=1.0, error_if_nonfinite=True)
     optimizer.step()
     return total
+
+
+def train_step(policy, tok, critic, batch, args, optimizer, parameters):
+    """One outer step uses one fixed batch, even when it takes multiple updates."""
+    if args.method in ("sft", "dpo"):
+        loss = update(batch, lambda row: offline_loss(policy, row, args), optimizer, parameters)
+        return {"loss": loss}
+
+    rollouts, stats = collect(policy, tok, critic, batch, args)
+
+    def loss_fn(rollout):
+        return online_loss(policy, critic, rollout, args)
+
+    total_loss = 0.0
+    for _ in range(args.update_epochs):
+        total_loss += update(rollouts, loss_fn, optimizer, parameters)
+    stats["loss"] = total_loss / args.update_epochs
+    return stats
 
 
 def checkpoint(path, policy, tok, critic):
@@ -181,16 +235,8 @@ def train(args):
     with (out / "metrics.jsonl").open("x", encoding="utf-8") as log:
         for step in range(1, steps + 1):
             batch = next(batch_iter)
-            stats = {"step": step}
-            if online:
-                rollouts, metrics = collect(policy, tok, critic, batch, args)
-                stats.update(metrics)
-                # Reuse the same behavior-policy snapshot for several clipped updates.
-                losses = [update(rollouts, lambda r: online_loss(policy, critic, r, args),
-                                 optimizer, parameters) for _ in range(args.update_epochs)]
-                stats["loss"] = sum(losses) / len(losses)
-            else:
-                stats["loss"] = update(batch, lambda r: offline_loss(policy, r, args), optimizer, parameters)
+            metrics = train_step(policy, tok, critic, batch, args, optimizer, parameters)
+            stats = {"step": step, **metrics}
             print(json.dumps(stats), file=log, flush=True)
             print(json.dumps(stats), flush=True)
             if args.save_every and step % args.save_every == 0 and step < steps:
